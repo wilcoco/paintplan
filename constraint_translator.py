@@ -99,11 +99,92 @@ def constraint(ctx):
 
 
 # ============================================
+# LLM 시스템 프롬프트 — 후처리 로직(transform)
+# ============================================
+TRANSFORM_PROMPT = """\
+너는 자동차 범퍼 도장 생산계획 **최적화가 끝난 뒤** 결과(생산계획)를 가공하는 코드 생성기다.
+MIP 최적화가 각 아이템의 회전별 생산량을 이미 정했고, 너는 그 결과를 읽어서 재배치/조정/검사하는
+파이썬 함수 하나를 만든다. (제약을 '추가'하는 게 아니라, 이미 나온 해를 '손보는' 단계다.)
+
+반드시 다음 형태의 함수 **하나만** 출력한다 (설명/마크다운/주석 금지, 코드만):
+
+def transform(ctx):
+    ...
+
+함수 안에서 쓸 수 있는 것은 ctx 객체와 그 메서드/속성, 그리고 sum, range, len, min, max, abs, enumerate 뿐이다.
+import, 파일접근, while문, 람다, 밑줄(_)로 시작하는 이름은 절대 쓰지 마라.
+
+대상 범위: D0(당일) 생산계획, 회전 0~9 (총 10회전). ctx.n_rotations = 10.
+
+ctx 인터페이스 — 읽기:
+- ctx.n_rotations         : 10
+- ctx.rotations_per_day   : 10
+- ctx.n_items             : 아이템 수
+- ctx.is_night(r)         : 회전 r이 야간(6~10회전, r>=5)이면 True
+- ctx.is_day_shift(r)     : 회전 r이 주간(1~5회전, r<5)이면 True
+- ctx.SPECIAL_COLORS      : 특수컬러 set {'MGG','T4M','UMA','ZRM','ISM','MRM'}
+- ctx.prod(i, r)          : 아이템 i의 회전 r 현재 생산량 (정수)
+- ctx.item_group(i)       : 아이템 i의 지그그룹 코드 (문자열, 없으면 '')
+- ctx.item_color(i)       : 아이템 i의 컬러 코드 (문자열, 없으면 '')
+- ctx.stock(i)            : 아이템 i의 기초재고
+- ctx.demand(i, r)        : 아이템 i의 회전 r D0 수요
+- ctx.rotation_total(r)   : 회전 r 전체 생산량 합
+- ctx.group_total(g, r)   : 그룹 g의 회전 r 생산량 합
+- ctx.color_total(c, r)   : 컬러 c의 회전 r 생산량 합
+- ctx.items_in_group(g)   : 그룹 g에 속한 아이템 인덱스 리스트
+- ctx.items_of_color(c)   : 컬러 c인 아이템 인덱스 리스트
+
+ctx 인터페이스 — 쓰기:
+- ctx.set_prod(i, r, qty) : 아이템 i의 회전 r 생산량을 qty로 설정 (0 미만은 0으로 클램프)
+- ctx.move(i, a, b, qty)  : 아이템 i의 생산량 qty개를 회전 a에서 회전 b로 이동 (a에 있는 양까지만)
+- ctx.flag(msg)           : 사람이 볼 메모(경고/알림)를 결과에 남김. 값은 바꾸지 않음
+
+중요: 생산량을 '줄이면' 재고부족(결품) 위험이 생긴다. 가능하면 '이동/재배치' 위주로 하고,
+검사만 필요하면 ctx.flag() 로 메모만 남겨라. 시스템이 실행 후 재고부족을 자동 재검증해 경고한다.
+
+예시 1) "회전별 총생산이 250개를 넘으면 초과분을 다음 회전으로 넘겨줘":
+def transform(ctx):
+    for r in range(ctx.n_rotations - 1):
+        over = ctx.rotation_total(r) - 250
+        if over > 0:
+            for i in range(ctx.n_items):
+                if over <= 0:
+                    break
+                mv = min(ctx.prod(i, r), over)
+                ctx.move(i, r, r + 1, mv)
+                over = over - mv
+
+예시 2) "A그룹 생산을 전부 주간으로 몰아줘":
+def transform(ctx):
+    for i in ctx.items_in_group('A'):
+        for r in range(ctx.n_rotations):
+            if ctx.is_night(r):
+                q = ctx.prod(i, r)
+                if q > 0:
+                    ctx.move(i, r, 0, q)
+
+예시 3) "특수컬러 총생산이 기초재고보다 적으면 경고만 표시":
+def transform(ctx):
+    for i in range(ctx.n_items):
+        if ctx.item_color(i).upper() in ctx.SPECIAL_COLORS:
+            total = sum(ctx.prod(i, r) for r in range(ctx.n_rotations))
+            if total < ctx.stock(i):
+                ctx.flag('특수컬러 아이템 ' + str(i) + ' 생산부족')
+
+지시가 이 인터페이스로 표현 불가능하거나 모호하면, 함수 본문 첫 줄에
+    ctx.reject("이유")
+만 호출하고 끝내라.
+
+이제 사용자 지시에 맞는 transform 함수 하나만 코드로 출력하라."""
+
+
+# ============================================
 # AST 화이트리스트 검증
 # ============================================
 ALLOWED_NODES = {
     ast.Module, ast.FunctionDef, ast.arguments, ast.arg,
     ast.For, ast.If, ast.Expr, ast.Assign, ast.AugAssign, ast.Return, ast.Pass,
+    ast.Break, ast.Continue,
     ast.Call, ast.Attribute, ast.Subscript, ast.Index,
     ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare,
     ast.Name, ast.Load, ast.Store, ast.Constant,
@@ -118,7 +199,8 @@ ALLOWED_NODES = {
 # 파이썬 버전별로 ast.Index가 없을 수 있음
 ALLOWED_NODES = {n for n in ALLOWED_NODES if n is not None}
 
-ALLOWED_BUILTINS = {'sum', 'range', 'len', 'min', 'max', 'abs', 'enumerate'}
+ALLOWED_BUILTINS = {'sum', 'range', 'len', 'min', 'max', 'abs', 'enumerate',
+                    'str', 'int', 'float', 'round', 'sorted'}
 
 # ctx 이외의 객체(주로 컬러/그룹 문자열)에 허용되는 안전한 메서드
 SAFE_METHODS = {'upper', 'lower', 'strip', 'startswith', 'endswith'}
@@ -128,23 +210,24 @@ class ValidationError(Exception):
     pass
 
 
-def validate_ast(code):
-    """생성 코드를 AST 화이트리스트로 검증. 통과하면 None, 실패하면 ValidationError 발생."""
+def validate_ast(code, fn_name='constraint'):
+    """생성 코드를 AST 화이트리스트로 검증. 통과하면 None, 실패하면 ValidationError 발생.
+    fn_name: 요구하는 함수 이름 ('constraint' 또는 'transform')."""
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
         raise ValidationError(f'문법 오류: {e}')
 
-    # 최상위는 def constraint(ctx) 하나뿐이어야 함
+    # 최상위는 def <fn_name>(ctx) 하나뿐이어야 함
     if (len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef)):
         raise ValidationError('최상위에 함수 정의 하나만 허용됩니다.')
     fn = tree.body[0]
-    if fn.name != 'constraint':
-        raise ValidationError("함수 이름은 'constraint' 여야 합니다.")
+    if fn.name != fn_name:
+        raise ValidationError(f"함수 이름은 '{fn_name}' 여야 합니다.")
     args = fn.args
     if (len(args.args) != 1 or args.args[0].arg != 'ctx' or
             args.vararg or args.kwarg or args.kwonlyargs or args.defaults):
-        raise ValidationError("함수 시그니처는 constraint(ctx) 여야 합니다.")
+        raise ValidationError(f"함수 시그니처는 {fn_name}(ctx) 여야 합니다.")
 
     for node in ast.walk(tree):
         if type(node) not in ALLOWED_NODES:
@@ -186,10 +269,11 @@ def validate_ast(code):
 # ============================================
 # Claude API 번역
 # ============================================
-def translate(nl_text, model=None):
-    """자연어 지시 → constraint 함수 소스코드. (API 키 필요)
+def translate(nl_text, model=None, kind='constraint'):
+    """자연어 지시 → 규칙 함수 소스코드. (API 키 필요)
 
-    반환: 코드 문자열 (def constraint(ctx): ...)
+    kind='constraint' → def constraint(ctx): ... (최적화 전 MIP 제약)
+    kind='transform'  → def transform(ctx): ...  (최적화 후 후처리 로직)
     예외: RuntimeError (API 키 없음/SDK 없음/응답 파싱 실패)
     """
     api_key = os.environ.get('ANTHROPIC_API_KEY')
@@ -200,12 +284,13 @@ def translate(nl_text, model=None):
     except ImportError:
         raise RuntimeError("anthropic SDK가 없습니다. 'pip install anthropic' 필요.")
 
+    system = TRANSFORM_PROMPT if kind == 'transform' else SYSTEM_PROMPT
     model = model or os.environ.get('CONSTRAINT_MODEL', 'claude-sonnet-4-6')
     client = anthropic.Anthropic(api_key=api_key)
     resp = client.messages.create(
         model=model,
         max_tokens=1500,
-        system=SYSTEM_PROMPT,
+        system=system,
         messages=[{'role': 'user', 'content': nl_text}],
     )
     text = ''.join(block.text for block in resp.content if block.type == 'text').strip()
@@ -244,13 +329,14 @@ def save_constraints(constraints):
         json.dump(constraints, f, ensure_ascii=False, indent=2)
 
 
-# 저장 전 실행가능성 테스트용 임시 제약 (스케줄러가 1회 주입)
+# 저장 전 실행가능성 테스트용 임시 규칙 (스케줄러가 1회 주입)
+# {'code': ..., 'kind': 'constraint'|'transform'} 또는 None
 _PREVIEW = None
 
 
-def set_preview(code):
+def set_preview(code, kind='constraint'):
     global _PREVIEW
-    _PREVIEW = code
+    _PREVIEW = {'code': code, 'kind': kind}
 
 
 def clear_preview():
@@ -258,25 +344,41 @@ def clear_preview():
     _PREVIEW = None
 
 
+def _rule_kind(rec):
+    """저장 레코드의 종류. kind 없으면 'constraint'(하위호환)."""
+    return rec.get('kind', 'constraint')
+
+
 def active_constraints():
-    """활성(enabled) 제약의 코드 리스트 반환 — 스케줄러가 주입할 대상.
-    미리보기 제약이 설정돼 있으면 마지막에 포함(실행가능성 테스트용)."""
-    items = [c for c in load_constraints() if c.get('enabled', True)]
-    if _PREVIEW:
-        items = items + [{'code': _PREVIEW, 'text': '[미리보기]', 'enabled': True}]
+    """활성 제약(kind=constraint) 코드 리스트 — MIP 주입 대상.
+    미리보기가 constraint면 마지막에 포함."""
+    items = [c for c in load_constraints()
+             if c.get('enabled', True) and _rule_kind(c) == 'constraint']
+    if _PREVIEW and _PREVIEW.get('kind', 'constraint') == 'constraint':
+        items = items + [{'code': _PREVIEW['code'], 'text': '[미리보기]', 'enabled': True}]
     return items
 
 
-def compile_constraint(code):
-    """검증된 코드를 컴파일해 constraint 함수 객체 반환.
-    호출 전 반드시 validate_ast 통과시킬 것."""
+def active_transforms():
+    """활성 후처리 로직(kind=transform) 코드 리스트 — 최적화 후 적용 대상.
+    미리보기가 transform이면 마지막에 포함."""
+    items = [c for c in load_constraints()
+             if c.get('enabled', True) and _rule_kind(c) == 'transform']
+    if _PREVIEW and _PREVIEW.get('kind') == 'transform':
+        items = items + [{'code': _PREVIEW['code'], 'text': '[미리보기]', 'enabled': True}]
+    return items
+
+
+def compile_constraint(code, fn_name='constraint'):
+    """검증된 코드를 컴파일해 규칙 함수 객체 반환.
+    호출 전 반드시 validate_ast(code, fn_name) 통과시킬 것."""
     namespace = {}
     # 내장함수 제한: 화이트리스트만 제공
     safe_builtins = {name: __builtins__[name] if isinstance(__builtins__, dict)
                      else getattr(__builtins__, name)
                      for name in ALLOWED_BUILTINS}
-    exec(compile(code, '<constraint>', 'exec'), {'__builtins__': safe_builtins}, namespace)
-    fn = namespace.get('constraint')
+    exec(compile(code, f'<{fn_name}>', 'exec'), {'__builtins__': safe_builtins}, namespace)
+    fn = namespace.get(fn_name)
     if not callable(fn):
-        raise ValidationError('constraint 함수를 찾을 수 없습니다.')
+        raise ValidationError(f'{fn_name} 함수를 찾을 수 없습니다.')
     return fn

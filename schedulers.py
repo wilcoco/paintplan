@@ -160,6 +160,141 @@ def apply_custom_constraints(ctx):
     return applied, errors
 
 
+# ============================================
+# 후처리 로직(transform) — 최적화 후 해를 가공하는 자유 로직
+# constraint_translator.TRANSFORM_PROMPT 의 ctx 스펙과 1:1로 맞출 것
+# 대상: D0 생산계획 item['prod'] (10회전)
+# ============================================
+class SolutionContext:
+    """생성된 transform 함수에 노출되는 '해(solution) 조작' 인터페이스.
+    MIP가 정한 item['prod']를 읽고 재배치/조정하거나 flag로 메모를 남긴다."""
+
+    def __init__(self, items, n_rotations=ROTATIONS):
+        self.items = items
+        self.n_rotations = n_rotations
+        self.rotations_per_day = ROTATIONS
+        self.n_items = len(items)
+        self.SPECIAL_COLORS = SPECIAL_COLORS
+        self.flags = []
+        self.changed = False
+        for it in items:
+            it.setdefault('prod', [0] * n_rotations)
+
+    # --- 시프트 ---
+    def is_night(self, r):
+        return (r % self.rotations_per_day) >= 5
+
+    def is_day_shift(self, r):
+        return (r % self.rotations_per_day) < 5
+
+    # --- 읽기 ---
+    def prod(self, i, r):
+        return int(self.items[i]['prod'][r])
+
+    def item_group(self, i):
+        return self.items[i].get('grp') or ''
+
+    def item_color(self, i):
+        return self.items[i].get('clr') or ''
+
+    def stock(self, i):
+        return int(self.items[i].get('stk', 0))
+
+    def demand(self, i, r):
+        d0 = self.items[i].get('d0', [0] * self.n_rotations)
+        return int(d0[r]) if r < len(d0) else 0
+
+    def rotation_total(self, r):
+        return sum(int(it['prod'][r]) for it in self.items)
+
+    def group_total(self, g, r):
+        return sum(int(it['prod'][r]) for it in self.items if (it.get('grp') or '') == g)
+
+    def color_total(self, c, r):
+        return sum(int(it['prod'][r]) for it in self.items if (it.get('clr') or '') == c)
+
+    def items_in_group(self, g):
+        return [i for i, it in enumerate(self.items) if (it.get('grp') or '') == g]
+
+    def items_of_color(self, c):
+        return [i for i, it in enumerate(self.items) if (it.get('clr') or '') == c]
+
+    # --- 쓰기 ---
+    def set_prod(self, i, r, qty):
+        qty = max(0, int(qty))
+        if self.items[i]['prod'][r] != qty:
+            self.items[i]['prod'][r] = qty
+            self.changed = True
+
+    def move(self, i, a, b, qty):
+        if a == b:
+            return
+        qty = min(max(0, int(qty)), int(self.items[i]['prod'][a]))
+        if qty <= 0:
+            return
+        self.items[i]['prod'][a] -= qty
+        self.items[i]['prod'][b] += qty
+        self.changed = True
+
+    def flag(self, msg):
+        self.flags.append(str(msg)[:200])
+
+    def reject(self, reason):
+        raise ConstraintRejected(reason)
+
+
+def check_inventory_feasibility(items, n_rotations=ROTATIONS, lead_time=2):
+    """D0 재고부족(결품) 재검증. 위반 메시지 리스트 반환 (빈 리스트면 이상 없음).
+    제약: ∀r  기초재고 + Σ생산[0..r-lead] - Σ수요[0..r] >= 0"""
+    violations = []
+    for idx, item in enumerate(items):
+        stk = int(item.get('stk', 0))
+        prod = item.get('prod', [0] * n_rotations)
+        d0 = item.get('d0', [0] * n_rotations)
+        for r in range(n_rotations):
+            cum_demand = sum(int(d0[rr]) for rr in range(min(r + 1, len(d0))))
+            avail = r - lead_time
+            cum_prod = sum(int(prod[rr]) for rr in range(avail + 1)) if avail >= 0 else 0
+            if stk + cum_prod - cum_demand < 0:
+                label = item.get('clr') or item.get('item_name') or f'아이템{idx}'
+                violations.append(f'{label}: {r+1}회전 재고부족({stk + cum_prod - cum_demand})')
+                break  # 아이템당 1건만 보고
+    return violations
+
+
+def apply_transforms(items, n_rotations=ROTATIONS):
+    """저장된 활성 후처리 로직을 순서대로 적용.
+    반환: (applied, errors, flags, feasibility_warnings)
+    - 적용 후 재고부족을 자동 재검증해 경고로 보고(차단하지 않음)."""
+    try:
+        from constraint_translator import active_transforms, validate_ast, compile_constraint
+    except ImportError:
+        return [], [], [], []
+    rules = active_transforms()
+    if not rules:
+        return [], [], [], []
+
+    ctx = SolutionContext(items, n_rotations)
+    applied, errors = [], []
+    for c in rules:
+        code = c.get('code', '')
+        label = c.get('text', '')[:40]
+        try:
+            validate_ast(code, fn_name='transform')
+            fn = compile_constraint(code, fn_name='transform')
+            fn(ctx)
+            applied.append(label)
+        except ConstraintRejected as e:
+            errors.append(f'[거부됨] {label}: {e}')
+        except Exception as e:
+            errors.append(f'[오류] {label}: {e}')
+
+    warnings = []
+    if ctx.changed:
+        warnings = check_inventory_feasibility(items, n_rotations)
+    return applied, errors, ctx.flags, warnings
+
+
 def get_color_change_cost(from_color):
     """컬러교환 시 빈행어 수"""
     if from_color and from_color.upper() in SPECIAL_COLORS:
@@ -740,6 +875,9 @@ def schedule_mip(items):
     for i, item in enumerate(items):
         item['prod'] = [int(x[i, r].solution_value()) for r in range(n_rotations)]
 
+    # 후처리 로직(transform) 적용 — 최적화 후 자유 로직으로 생산계획 가공
+    _t_applied, _t_errors, _t_flags, _t_warnings = apply_transforms(items, n_rotations)
+
     # 지그교체 계산 (실제 위치 비교 - 정확한 계산)
     # MIP delta는 예산 제약용, 실제 값은 위치 비교로 계산
     jig_changes = [0] * n_rotations
@@ -786,6 +924,10 @@ def schedule_mip(items):
         'algorithm': 'MIP',
         'custom_applied': _applied,
         'custom_errors': _custom_errors,
+        'transform_applied': _t_applied,
+        'transform_errors': _t_errors,
+        'transform_flags': _t_flags,
+        'feasibility_warnings': _t_warnings,
         'd0': {
             'color_changes': cc_count,
             'cc_count': cc_count,  # 리포트 호환
@@ -1027,6 +1169,9 @@ def schedule_mip_2days(items):
         item['prod'] = [int(x[i, r].solution_value()) for r in range(10)]  # D0
         item['prod1'] = [int(x[i, r].solution_value()) for r in range(10, 20)]  # D+1
 
+    # 후처리 로직(transform) 적용 — D0 생산계획 대상 (10회전)
+    _t_applied, _t_errors, _t_flags, _t_warnings = apply_transforms(items, 10)
+
     # D0 지그교체 계산
     jig_changes_d0 = [0] * 10
     prev_positions = None
@@ -1086,6 +1231,10 @@ def schedule_mip_2days(items):
         'algorithm': 'MIP_2days',
         'custom_applied': _applied,
         'custom_errors': _custom_errors,
+        'transform_applied': _t_applied,
+        'transform_errors': _t_errors,
+        'transform_flags': _t_flags,
+        'feasibility_warnings': _t_warnings,
         'd0': {
             'color_changes': losses_d0['cc_count'],
             'cc_count': losses_d0['cc_count'],

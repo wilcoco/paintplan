@@ -588,31 +588,36 @@ def api_translate_constraint():
     data = request.json or {}
     text = (data.get('text') or '').strip()
     demand_date = data.get('date')
+    kind = data.get('kind', 'constraint')
+    if kind not in ('constraint', 'transform'):
+        kind = 'constraint'
+    fn_name = 'transform' if kind == 'transform' else 'constraint'
     if not text:
         return jsonify({'error': '지시문이 비어 있습니다.'}), 400
 
     # 1. 번역
     try:
-        code = translate(text)
+        code = translate(text, kind=kind)
     except RuntimeError as e:
         return jsonify({'error': f'번역 실패: {e}'}), 500
 
     # 2. AST 검증
     try:
-        validate_ast(code)
+        validate_ast(code, fn_name=fn_name)
     except ValidationError as e:
-        return jsonify({'code': code, 'valid': False,
+        return jsonify({'code': code, 'valid': False, 'kind': kind,
                         'error': f'안전성 검증 실패: {e}'}), 200
 
-    result = {'code': code, 'valid': True, 'feasible': None, 'feasible_msg': ''}
+    result = {'code': code, 'valid': True, 'kind': kind,
+              'feasible': None, 'feasible_msg': ''}
 
-    # 3. 실행가능성 테스트 (날짜가 주어지면)
+    # 3. 실행가능성 테스트 (날짜가 주어지면) — 제약/후처리 모두 solver 1회 돌려 확인
     if demand_date:
         try:
             from schedulers import schedule_mip
             items = load_data_from_db(demand_date)
             if items:
-                set_preview(code)
+                set_preview(code, kind=kind)
                 try:
                     res = schedule_mip(items)
                 finally:
@@ -621,8 +626,13 @@ def api_translate_constraint():
                     result['feasible'] = False
                     result['feasible_msg'] = res['error']
                 else:
-                    result['feasible'] = True
-                    result['feasible_msg'] = '실행가능: 해를 찾았습니다.'
+                    warns = res.get('feasibility_warnings') or []
+                    if kind == 'transform' and warns:
+                        result['feasible'] = False
+                        result['feasible_msg'] = '후처리 후 재고부족 발생: ' + ' / '.join(warns[:5])
+                    else:
+                        result['feasible'] = True
+                        result['feasible_msg'] = '실행가능: 해를 찾았습니다.'
             else:
                 result['feasible_msg'] = f'{demand_date} 데이터 없음 — 실행가능성 미검증'
         except Exception as e:
@@ -640,16 +650,21 @@ def api_save_constraint():
     data = request.json or {}
     text = (data.get('text') or '').strip()
     code = (data.get('code') or '').strip()
+    kind = data.get('kind', 'constraint')
+    if kind not in ('constraint', 'transform'):
+        kind = 'constraint'
+    fn_name = 'transform' if kind == 'transform' else 'constraint'
     if not text or not code:
         return jsonify({'error': 'text와 code가 필요합니다.'}), 400
     try:
-        validate_ast(code)
+        validate_ast(code, fn_name=fn_name)
     except ValidationError as e:
         return jsonify({'error': f'안전성 검증 실패: {e}'}), 400
 
     constraints = load_constraints()
     new_id = max([c.get('id', 0) for c in constraints], default=0) + 1
-    constraints.append({'id': new_id, 'text': text, 'code': code, 'enabled': True})
+    constraints.append({'id': new_id, 'text': text, 'code': code,
+                        'kind': kind, 'enabled': True})
     save_constraints(constraints)
     return jsonify({'id': new_id, 'ok': True})
 
