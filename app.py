@@ -326,6 +326,161 @@ def api_get_items():
         'jig_group': i.jig_group
     } for i in items])
 
+
+@app.route('/api/items', methods=['POST'])
+def api_add_item():
+    """아이템 추가 (지그그룹 생략 시 차종/아이템으로 자동 추론)"""
+    data = request.json or {}
+    car_type = (data.get('car_type') or '').strip()
+    item_name = (data.get('item_name') or '').strip()
+    color = (data.get('color') or '').strip()
+    detail = (data.get('detail') or '').strip()
+    if not car_type or not item_name or not color:
+        return jsonify({'error': '차종·아이템·컬러는 필수입니다.'}), 400
+    jig_group = (data.get('jig_group') or '').strip() or get_grp(car_type, item_name, detail)
+    # 중복 방지
+    exists = Item.query.filter_by(car_type=car_type, item_name=item_name,
+                                  detail=detail, color=color).first()
+    if exists:
+        return jsonify({'error': '이미 존재하는 아이템입니다.', 'id': exists.id}), 409
+    item = Item(car_type=car_type, item_name=item_name, detail=detail,
+                color=color, jig_group=jig_group)
+    db.session.add(item)
+    db.session.commit()
+    return jsonify({'id': item.id, 'jig_group': jig_group, 'ok': True})
+
+
+@app.route('/api/items/<int:item_id>', methods=['POST'])
+def api_edit_item(item_id):
+    """아이템 수정"""
+    item = Item.query.get(item_id)
+    if not item:
+        return jsonify({'error': 'not found'}), 404
+    data = request.json or {}
+    for field in ('car_type', 'item_name', 'detail', 'color', 'jig_group'):
+        if field in data and data[field] is not None:
+            setattr(item, field, str(data[field]).strip())
+    db.session.commit()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/items/<int:item_id>', methods=['DELETE'])
+def api_delete_item(item_id):
+    """아이템 삭제 (관련 수요·재고도 함께 삭제)"""
+    item = Item.query.get(item_id)
+    if not item:
+        return jsonify({'error': 'not found'}), 404
+    DailyDemand.query.filter_by(item_id=item_id).delete()
+    Inventory.query.filter_by(item_id=item_id).delete()
+    db.session.delete(item)
+    db.session.commit()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/jig-groups/<code>', methods=['DELETE'])
+def api_delete_jig_group(code):
+    """지그그룹 삭제"""
+    group = JigGroup.query.filter_by(code=code).first()
+    if not group:
+        return jsonify({'error': 'not found'}), 404
+    db.session.delete(group)
+    db.session.commit()
+    return jsonify({'ok': True})
+
+
+# ============================================
+# 설정 자연어 편집 (자연어 → 설정 액션 JSON)
+# ============================================
+def _settings_context():
+    configs = [{'key': c.key, 'value': c.value} for c in SystemConfig.query.all()]
+    jigs = [{'code': g.code, 'name': g.name, 'max_jigs': g.max_jigs,
+             'pcs_per_jig': g.pcs_per_jig} for g in JigGroup.query.order_by(JigGroup.code).all()]
+    return configs, jigs
+
+
+@app.route('/api/settings/nl/translate', methods=['POST'])
+def api_settings_nl_translate():
+    """자연어 → 설정 액션(JSON) 번역 + 검증. 적용하지 않고 미리보기만 반환."""
+    from settings_translator import translate_settings, validate_actions, summarize_actions, SettingsError
+    text = ((request.json or {}).get('text') or '').strip()
+    if not text:
+        return jsonify({'error': '지시문이 비어 있습니다.'}), 400
+    configs, jigs = _settings_context()
+    try:
+        data = translate_settings(text, configs, jigs)
+    except SettingsError as e:
+        return jsonify({'error': f'번역 실패: {e}'}), 500
+    actions = data.get('actions', [])
+    try:
+        validate_actions(actions)
+    except SettingsError as e:
+        return jsonify({'actions': actions, 'valid': False, 'error': f'검증 실패: {e}'}), 200
+    return jsonify({'actions': actions, 'valid': True,
+                    'summary': summarize_actions(actions), 'note': data.get('note', '')})
+
+
+@app.route('/api/settings/nl/apply', methods=['POST'])
+def api_settings_nl_apply():
+    """승인된 설정 액션을 DB에 적용 (재검증 후)."""
+    from settings_translator import validate_actions, SettingsError
+    actions = (request.json or {}).get('actions', [])
+    try:
+        validate_actions(actions)
+    except SettingsError as e:
+        return jsonify({'error': f'검증 실패: {e}'}), 400
+
+    applied, errors = [], []
+    for a in actions:
+        op = a['op']
+        try:
+            if op == 'set_config':
+                key = str(a['key']).strip()
+                cfg = SystemConfig.query.filter_by(key=key).first()
+                if cfg:
+                    cfg.value = str(a['value'])
+                else:
+                    db.session.add(SystemConfig(key=key, value=str(a['value'])))
+                applied.append(f"설정 {key}={a['value']}")
+            elif op in ('update_jig', 'add_jig'):
+                code = str(a['code']).strip()
+                g = JigGroup.query.filter_by(code=code).first()
+                if g:
+                    if 'name' in a: g.name = str(a['name'])
+                    if 'max_jigs' in a: g.max_jigs = int(a['max_jigs'])
+                    if 'pcs_per_jig' in a: g.pcs_per_jig = int(a['pcs_per_jig'])
+                else:
+                    db.session.add(JigGroup(code=code, name=str(a.get('name', code)),
+                                            max_jigs=int(a.get('max_jigs', 0)),
+                                            pcs_per_jig=int(a.get('pcs_per_jig', 1))))
+                applied.append(f"지그 {code}")
+            elif op == 'delete_jig':
+                g = JigGroup.query.filter_by(code=str(a['code']).strip()).first()
+                if g:
+                    db.session.delete(g)
+                applied.append(f"지그삭제 {a['code']}")
+            elif op == 'add_item':
+                ct = str(a['car_type']).strip(); it = str(a['item_name']).strip()
+                clr = str(a['color']).strip(); det = str(a.get('detail', '')).strip()
+                grp = str(a.get('jig_group', '')).strip() or get_grp(ct, it, det)
+                if not Item.query.filter_by(car_type=ct, item_name=it, detail=det, color=clr).first():
+                    db.session.add(Item(car_type=ct, item_name=it, detail=det, color=clr, jig_group=grp))
+                applied.append(f"아이템추가 {ct}/{it}/{clr}")
+            elif op == 'delete_item':
+                q = Item.query.filter_by(car_type=str(a['car_type']).strip(),
+                                         item_name=str(a['item_name']).strip(),
+                                         color=str(a['color']).strip())
+                if a.get('detail'):
+                    q = q.filter_by(detail=str(a['detail']).strip())
+                for item in q.all():
+                    DailyDemand.query.filter_by(item_id=item.id).delete()
+                    Inventory.query.filter_by(item_id=item.id).delete()
+                    db.session.delete(item)
+                applied.append(f"아이템삭제 {a['car_type']}/{a['item_name']}/{a['color']}")
+        except Exception as e:
+            errors.append(f"{op}: {e}")
+    db.session.commit()
+    return jsonify({'ok': True, 'applied': applied, 'errors': errors})
+
 @app.route('/api/demand/upload', methods=['POST'])
 def api_upload_demand():
     """엑셀 파일로 수요 업로드"""
