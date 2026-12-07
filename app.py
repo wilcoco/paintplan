@@ -22,9 +22,13 @@ except ImportError:
 app = Flask(__name__)
 
 # Database configuration
+# 드라이버를 psycopg2로 명시(+psycopg2). 미지정 시 최신 SQLAlchemy가 psycopg3를
+# 기본 선택해 'No module named psycopg'로 부팅 크래시 (psycopg2-binary만 설치됨).
 database_url = os.environ.get('DATABASE_URL', 'sqlite:///paintplan.db')
 if database_url.startswith('postgres://'):
-    database_url = database_url.replace('postgres://', 'postgresql://', 1)
+    database_url = database_url.replace('postgres://', 'postgresql+psycopg2://', 1)
+elif database_url.startswith('postgresql://'):
+    database_url = database_url.replace('postgresql://', 'postgresql+psycopg2://', 1)
 
 app.config['SQLALCHEMY_DATABASE_URI'] = database_url
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
