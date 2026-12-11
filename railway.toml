@@ -1,0 +1,5 @@
+# Railway 배포 설정
+# railpack 자동생성 start command에 --timeout 이 빠져 gunicorn 기본 30초가 적용됨.
+# 대용량 업로드/최적화가 30초를 넘겨 WORKER TIMEOUT 나지 않도록 명시적으로 상향.
+[deploy]
+startCommand = "gunicorn app:app --bind 0.0.0.0:$PORT --timeout 120 --workers 1 --graceful-timeout 30"

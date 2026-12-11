@@ -500,110 +500,105 @@ def api_upload_demand():
         return jsonify({'error': 'Date required'}), 400
 
     try:
+        from datetime import timedelta
         import openpyxl
+
+        base_date = datetime.strptime(demand_date, '%Y-%m-%d').date()
+        demand_config = [
+            (0, [22, 24, 26, 28, 30, 32, 34, 36, 38, 40]),   # D0
+            (1, [43, 45, 47, 49, 51, 53, 55, 57, 59, 61]),   # D+1
+            (2, [67, 69, 71, 73, 75, 77, 79, 81, 83, 85]),   # D+2
+        ]
+        target_dates = {off: base_date + timedelta(days=off) for off, _ in demand_config}
+
+        # 1) 엑셀 파싱 (DB 접근 없음)
         wb = openpyxl.load_workbook(file, data_only=True)
         ws = wb.active
-
-        items_created = 0
-        demands_created = 0
-
+        parsed = []  # {key, jig_grp, demands:{(date,rot):qty}, stock}
         ct, it = None, None
-        for r in range(8, 200):  # Adjust range as needed
+        for r in range(8, 200):
             a, b, c, d, e, f = [ws.cell(r, i).value for i in range(1, 7)]
-
-            # Skip subtotal rows
             if any(v and ('합계' in str(v) or '소계' in str(v)) for v in [b, d, e]):
                 continue
-
             if a: ct = str(a).replace('\n', ' ').strip()
             if b: it = str(b).replace('\n', ' ').strip()
             if not ct or not it:
                 continue
-
             clr = str(f).replace('\n', '').strip() if f else ''
             if not clr or clr == 'None':
                 continue
-
             det = str(c).replace('\n', ' ').strip() if c else ''
             if not det or det == 'None':
                 det = ''
-
-            # Get or create item
-            jig_grp = get_grp(ct, it, det)
-            item = Item.query.filter_by(
-                car_type=ct,
-                item_name=it,
-                detail=det,
-                color=clr
-            ).first()
-
-            if not item:
-                item = Item(
-                    car_type=ct,
-                    item_name=it,
-                    detail=det,
-                    color=clr,
-                    jig_group=jig_grp
-                )
-                db.session.add(item)
-                db.session.flush()
-                items_created += 1
-
-            # Read rotation demands for D0, D+1, D+2
-            from datetime import timedelta
-            base_date = datetime.strptime(demand_date, '%Y-%m-%d').date()
-
-            demand_config = [
-                # (day_offset, columns)
-                (0, [22, 24, 26, 28, 30, 32, 34, 36, 38, 40]),   # D0
-                (1, [43, 45, 47, 49, 51, 53, 55, 57, 59, 61]),   # D+1
-                (2, [67, 69, 71, 73, 75, 77, 79, 81, 83, 85]),   # D+2
-            ]
-
-            for day_offset, demand_cols in demand_config:
-                target_date = base_date + timedelta(days=day_offset)
-                for rot, col in enumerate(demand_cols, 1):
-                    qty = ws.cell(r, col).value
-                    qty = int(qty) if isinstance(qty, (int, float)) else 0
-
-                    existing = DailyDemand.query.filter_by(
-                        item_id=item.id,
-                        demand_date=target_date,
-                        rotation=rot
-                    ).first()
-
-                    if existing:
-                        existing.quantity = qty
-                    else:
-                        db.session.add(DailyDemand(
-                            item_id=item.id,
-                            demand_date=target_date,
-                            rotation=rot,
-                            quantity=qty
-                        ))
-                        demands_created += 1
-
-            # Read inventory (columns G, H)
+            demands = {}
+            for day_offset, cols in demand_config:
+                td = target_dates[day_offset]
+                for rot, col in enumerate(cols, 1):
+                    qv = ws.cell(r, col).value
+                    demands[(td, rot)] = int(qv) if isinstance(qv, (int, float)) else 0
             g, h = ws.cell(r, 7).value, ws.cell(r, 8).value
-            stk = (int(g) if isinstance(g, (int, float)) else 0) + (int(h) if isinstance(h, (int, float)) else 0)
-
-            inv = Inventory.query.filter_by(
-                item_id=item.id,
-                stock_date=datetime.strptime(demand_date, '%Y-%m-%d').date()
-            ).first()
-
-            if inv:
-                inv.quantity = stk
-            else:
-                db.session.add(Inventory(
-                    item_id=item.id,
-                    stock_date=datetime.strptime(demand_date, '%Y-%m-%d').date(),
-                    quantity=stk
-                ))
-
-        db.session.commit()
+            stock = (int(g) if isinstance(g, (int, float)) else 0) + \
+                    (int(h) if isinstance(h, (int, float)) else 0)
+            parsed.append({'key': (ct, it, det, clr), 'jig_grp': get_grp(ct, it, det),
+                           'demands': demands, 'stock': stock})
         wb.close()
 
+        # 2) 기존 아이템 일괄 로드 + 신규 아이템 일괄 생성 (쿼리 1회)
+        item_map = {(i.car_type, i.item_name, i.detail or '', i.color): i
+                    for i in Item.query.all()}
+        items_created = 0
+        new_items = []
+        for rec in parsed:
+            if rec['key'] not in item_map:
+                c_, i_, d_, clr_ = rec['key']
+                obj = Item(car_type=c_, item_name=i_, detail=d_, color=clr_, jig_group=rec['jig_grp'])
+                db.session.add(obj)
+                item_map[rec['key']] = obj
+                new_items.append(obj)
+                items_created += 1
+        if new_items:
+            db.session.flush()  # ID 할당
+        item_ids = {rec['key']: item_map[rec['key']].id for rec in parsed}
+        all_ids = list(set(item_ids.values()))
+
+        # 3) 기존 수요/재고 일괄 로드 (쿼리 각 1회)
+        dates = list(target_dates.values())
+        demand_map, inv_map = {}, {}
+        if all_ids:
+            for dd in DailyDemand.query.filter(
+                    DailyDemand.item_id.in_(all_ids),
+                    DailyDemand.demand_date.in_(dates)).all():
+                demand_map[(dd.item_id, dd.demand_date, dd.rotation)] = dd
+            for iv in Inventory.query.filter(
+                    Inventory.item_id.in_(all_ids),
+                    Inventory.stock_date == base_date).all():
+                inv_map[iv.item_id] = iv
+
+        # 4) 메모리 상에서 업서트 → 신규는 bulk add
+        demands_created = 0
+        to_add = []
+        for rec in parsed:
+            iid = item_ids[rec['key']]
+            for (td, rot), qty in rec['demands'].items():
+                existing = demand_map.get((iid, td, rot))
+                if existing:
+                    existing.quantity = qty
+                else:
+                    nd = DailyDemand(item_id=iid, demand_date=td, rotation=rot, quantity=qty)
+                    to_add.append(nd)
+                    demand_map[(iid, td, rot)] = nd
+                    demands_created += 1
+            inv = inv_map.get(iid)
+            if inv:
+                inv.quantity = rec['stock']
+            else:
+                niv = Inventory(item_id=iid, stock_date=base_date, quantity=rec['stock'])
+                to_add.append(niv)
+                inv_map[iid] = niv
+        if to_add:
+            db.session.add_all(to_add)
+
+        db.session.commit()
         return jsonify({
             'success': True,
             'items_created': items_created,
@@ -612,6 +607,8 @@ def api_upload_demand():
 
     except Exception as e:
         db.session.rollback()
+        import traceback
+        traceback.print_exc()
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/demand/dates', methods=['GET'])
