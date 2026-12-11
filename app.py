@@ -561,48 +561,44 @@ def api_upload_demand():
         item_ids = {rec['key']: item_map[rec['key']].id for rec in parsed}
         all_ids = list(set(item_ids.values()))
 
-        # 3) 기존 수요/재고 일괄 로드 (쿼리 각 1회)
+        # 3) 해당 아이템·날짜의 기존 수요/재고 삭제 (각 DELETE 1회)
+        #    업로드 파일이 그 날짜 수요를 전부 정의하므로 삭제 후 재삽입이 정확.
         dates = list(target_dates.values())
-        demand_map, inv_map = {}, {}
         if all_ids:
-            for dd in DailyDemand.query.filter(
-                    DailyDemand.item_id.in_(all_ids),
-                    DailyDemand.demand_date.in_(dates)).all():
-                demand_map[(dd.item_id, dd.demand_date, dd.rotation)] = dd
-            for iv in Inventory.query.filter(
-                    Inventory.item_id.in_(all_ids),
-                    Inventory.stock_date == base_date).all():
-                inv_map[iv.item_id] = iv
+            DailyDemand.query.filter(
+                DailyDemand.item_id.in_(all_ids),
+                DailyDemand.demand_date.in_(dates)
+            ).delete(synchronize_session=False)
+            Inventory.query.filter(
+                Inventory.item_id.in_(all_ids),
+                Inventory.stock_date == base_date
+            ).delete(synchronize_session=False)
 
-        # 4) 메모리 상에서 업서트 → 신규는 bulk add
-        demands_created = 0
-        to_add = []
+        # 4) Core 벌크 삽입(executemany) — 수천 행을 다중행 INSERT로 한 번에
+        demand_rows, inv_by_item, seen = [], {}, set()
         for rec in parsed:
             iid = item_ids[rec['key']]
             for (td, rot), qty in rec['demands'].items():
-                existing = demand_map.get((iid, td, rot))
-                if existing:
-                    existing.quantity = qty
-                else:
-                    nd = DailyDemand(item_id=iid, demand_date=td, rotation=rot, quantity=qty)
-                    to_add.append(nd)
-                    demand_map[(iid, td, rot)] = nd
-                    demands_created += 1
-            inv = inv_map.get(iid)
-            if inv:
-                inv.quantity = rec['stock']
-            else:
-                niv = Inventory(item_id=iid, stock_date=base_date, quantity=rec['stock'])
-                to_add.append(niv)
-                inv_map[iid] = niv
-        if to_add:
-            db.session.add_all(to_add)
+                k = (iid, td, rot)
+                if k in seen:
+                    continue
+                seen.add(k)
+                demand_rows.append({'item_id': iid, 'demand_date': td,
+                                    'rotation': rot, 'quantity': qty})
+            inv_by_item[iid] = {'item_id': iid, 'stock_date': base_date,
+                                'quantity': rec['stock']}
+
+        from sqlalchemy import insert as sa_insert
+        if demand_rows:
+            db.session.execute(sa_insert(DailyDemand), demand_rows)
+        if inv_by_item:
+            db.session.execute(sa_insert(Inventory), list(inv_by_item.values()))
 
         db.session.commit()
         return jsonify({
             'success': True,
             'items_created': items_created,
-            'demands_created': demands_created
+            'demands_created': len(demand_rows)
         })
 
     except Exception as e:
